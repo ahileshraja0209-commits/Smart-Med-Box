@@ -2403,6 +2403,26 @@
       appId: "1:454756567569:web:aab5c4852b3950f59cffb0"
     };
 
+    const TELEGRAM_BOT_TOKEN = "9137215748:AAFVeR8gmM_DvrtT4sUdDZZ7saIMJBbb-U4";
+    const TELEGRAM_CHAT_ID = "1473561932";
+    const TELEGRAM_API_BASE = "https://api.telegram.org"; // Replace with your Cloudflare Worker URL if ISP blocks Telegram
+
+    async function sendTelegramMessage(text) {
+      const response = await fetch(`${TELEGRAM_API_BASE}/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: TELEGRAM_CHAT_ID,
+          text
+        })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) {
+        throw new Error(data.description || `Telegram HTTP ${response.status}`);
+      }
+      return data;
+    }
+
     // Load custom config from localStorage if saved, or use medbox-584ec
     let activeFirebaseConfig = DEFAULT_FIREBASE_CONFIG;
     try {
@@ -2830,37 +2850,36 @@
       if (!stockBaseline || quantity / stockBaseline >= 0.15 || med.lowStockAlertSent || med._lowStockAlertInFlight) return;
 
       const endpoint = localStorage.getItem("smb_telegram_endpoint") || "";
-      if (!endpoint) {
-        if (!med._lowStockEndpointWarned) {
-          showToast(`${med.name} is below 15% stock. Add a Telegram endpoint in settings to send an alert.`, "warn");
-          med._lowStockEndpointWarned = true;
-        }
-        return;
-      }
 
       med._lowStockAlertInFlight = true;
       const alertedStockBaseline = stockBaseline;
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 10000);
       try {
-        const response = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            type: "low-stock",
-            medicine: {
-              id: medId,
-              name: med.name,
-              remainingQuantity: quantity,
-              stockBaseline,
-              estimatedSupplyDays: getEstimatedSupplyDays(med),
-              reminderIntervalDays: Math.max(1, Number(med.intervalDays) || 1),
-              courseEndDate: getCourseEndDate(med)
-            }
-          })
-        });
-        if (!response.ok) throw new Error(`Alert endpoint returned HTTP ${response.status}`);
+        if (endpoint) {
+          const response = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              type: "low-stock",
+              medicine: {
+                id: medId,
+                name: med.name,
+                remainingQuantity: quantity,
+                stockBaseline,
+                estimatedSupplyDays: getEstimatedSupplyDays(med),
+                reminderIntervalDays: Math.max(1, Number(med.intervalDays) || 1),
+                courseEndDate: getCourseEndDate(med)
+              }
+            })
+          });
+          if (!response.ok) throw new Error(`Alert endpoint returned HTTP ${response.status}`);
+        } else {
+          const supplyDays = getEstimatedSupplyDays(med);
+          const lowStockMsg = `LOW STOCK ALERT\nMedicine: ${med.name}\nRemaining: ${quantity} tablets (below 15% of ${stockBaseline})${supplyDays !== null ? `\nEstimated supply: ${supplyDays} day(s)` : ""}`;
+          await sendTelegramMessage(lowStockMsg);
+        }
       } catch (error) {
         console.error("Low-stock Telegram alert failed:", error);
         showToast(`Could not send low-stock alert for ${med.name}: ${error.message}`, "error");
@@ -3731,18 +3750,14 @@
         })();
       }
 
-      // Also send Telegram dose reminder via local server if available
+      // Send Telegram dose reminder directly via Telegram Bot API
       const tgMsg = `ITS TIME TO TAKE YOUR DOSE OF MEDICATION\nMedicine: ${med.name}\nDosage: ${med.dosage || '1 tablet'}\nTime: ${med.reminderTime || '--:--'}\nSlot: ${med.slot || 'Box'}`;
       (async () => {
-        for (const url of ["/api/send-telegram", "http://localhost:5500/api/send-telegram"]) {
-          try {
-            const r = await fetch(url, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ text: tgMsg })
-            });
-            if (r.ok) break;
-          } catch (_) {}
+        try {
+          await sendTelegramMessage(tgMsg);
+        } catch (error) {
+          console.error("Telegram dose reminder failed:", error);
+          showToast(`Telegram alert failed: ${error.message}`, "error");
         }
       })();
 
